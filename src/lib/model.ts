@@ -13,7 +13,9 @@ export type Country = keyof typeof markets;
 export const depositMethods = ['mir', 'sbp', 'crypto'] as const;
 export type DepositMethod = typeof depositMethods[number];
 export const depositMethodLabels: Record<DepositMethod, string> = { mir: 'Карты МИР', sbp: 'СБП', crypto: 'Crypto' };
+export type PaymentMethodOption = { id: string; kind: DepositMethod; name: string };
 export type Brand = { id: string; label: string; game: string };
+export const adminPanelTitle = 'Панель контроля данных проектов';
 export type Item = { id: string; label: string; kind: ItemKind; tier: number; price: number; active: boolean; art_index: number | null };
 export type InventoryItem = Item & { inventoryId: string };
 export type AccountRestrictions = { banned_at: string | null; withdrawal_blocked_at: string | null };
@@ -27,7 +29,8 @@ export type Round = { id: string; source_label: string; target_label: string; so
   target_price: number; chance_bp: number; roll_bp: number; version: string; won: boolean; created_at: string; stake_kind: StakeKind;
   source_tier: number | null; target_tier: number };
 export type Deposit = { id: string; country: Country; currency: string; amount_minor: number; coins: number; method: DepositMethod | null;
-  state: 'pending' | 'succeeded' | 'failed' | 'cancelled' | 'refunded'; is_first: boolean; created_at: string };
+  method_id?: string | null; method_name?: string | null;
+  state: 'pending' | 'succeeded' | 'failed' | 'cancelled' | 'refunded'; is_first: boolean; created_at: string; reviewed_at: string | null; refunded_at?: string | null };
 export type BonusWager = { id: string; bonus_coins: number; multiplier_hundredths: number;
   required_coins: number; played_coins: number; created_at: string };
 export type WagerProgress = { required: number; played: number };
@@ -45,7 +48,7 @@ export type AdminPlayer = Player & {
 };
 export type FtdDelivery = {
   eventId: string | null;
-  deliveries: { destination: 'ads' | 'analytics' | 'keitaro'; status: string; attempts: number;
+  deliveries: { destination: 'ads' | 'analytics' | 'keitaro' | 'control_center'; status: string; attempts: number;
     last_attempt_at: string | null; sent_at: string | null; last_error: string | null }[];
 };
 
@@ -54,7 +57,7 @@ export type AdminSnapshot = {
   trend: { day: string; volume: number; deposits: number }[];
   users: (Actor & { balance: number; source: string | null; created_at: string })[];
   ledger: (Ledger & { name: string; user_id: string })[];
-  deposits: (Deposit & { name: string })[];
+  deposits: (Deposit & { name: string; provider: string })[];
   rounds: (Round & { name: string })[];
   audit: { id: string; action: string; reason: string; created_at: string; actor: string; target: string | null }[];
   catalog: Item[];

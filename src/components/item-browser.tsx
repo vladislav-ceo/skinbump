@@ -18,7 +18,7 @@ function ItemSearch({ label, value, onChange, disabled, inputRef }: {
 
 const catalogPageSize = 16;
 const initialFilters = { query: '', tier: '', kind: '' as ItemKind | '', min: '', max: '', affordable: false };
-export const initialCatalogView = { filters: initialFilters, sort: 'low' as 'low' | 'high', limit: catalogPageSize, filtersOpen: false };
+export const initialCatalogView = { filters: initialFilters, sort: 'high' as 'low' | 'high', limit: catalogPageSize, filtersOpen: false };
 export type CatalogView = typeof initialCatalogView;
 
 export function TargetCatalog({ items, selected, locked, balance, chooseTarget, searchRef, view, setView }: {
@@ -32,7 +32,7 @@ export function TargetCatalog({ items, selected, locked, balance, chooseTarget, 
     && (!tier || item.tier === Number(tier)) && (!kind || item.kind === kind)
     && (!min || item.price >= Number(min)) && (!max || item.price <= Number(max))
     && (!affordable || balance === undefined || (coinStakeLimits(item)?.initial ?? Infinity) <= balance));
-  if (sort === 'high') visible.reverse();
+  visible.sort((a, b) => sort === 'high' ? b.price - a.price : a.price - b.price);
 
   function update(values: Partial<typeof initialFilters>) {
     setView({ ...view, filters: { ...filters, ...values }, limit: catalogPageSize });
@@ -51,7 +51,7 @@ export function TargetCatalog({ items, selected, locked, balance, chooseTarget, 
         <ItemSearch inputRef={searchRef} label="Найти цель" value={query} onChange={query => update({ query })} disabled={locked} />
         <label className="catalog-sort"><BrandIcon name="sort" size={17} /><select aria-label="Сортировка целей" value={sort} disabled={locked}
           onChange={event => setView({ ...view, sort: event.target.value === 'high' ? 'high' : 'low', limit: catalogPageSize })}>
-          <option value="low">Сначала дешевле</option><option value="high">Сначала дороже</option>
+          <option value="high">Сначала дороже</option><option value="low">Сначала дешевле</option>
         </select></label>
       </div>
       <details className="arena-options" open={filtersOpen} onToggle={event => {

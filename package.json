@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.18" },
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "dev": "next dev --hostname 127.0.0.1 --port 3100",
     "build": "next build --webpack",
@@ -12,12 +14,15 @@
     "db:migrate": "node --env-file-if-exists=.env.local scripts/migrate.mjs",
     "db:local": "sh scripts/postgres.sh",
     "demo": "node --env-file-if-exists=.env.local scripts/demo.mjs",
+    "control:demo": "node scripts/control-demo.mjs",
     "worker": "node --env-file-if-exists=.env.local scripts/worker.mjs",
-    "verify": "node scripts/verify.mjs"
+    "verify": "node scripts/verify.mjs",
+    "verify:control": "node scripts/verify-control.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
     "next": "^16.2.2",
+    "openid-client": "^6.9.1",
     "pg": "^8.16.3",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",

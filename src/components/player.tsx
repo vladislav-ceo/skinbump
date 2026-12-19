@@ -3,23 +3,24 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
 import Image from 'next/image';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
 import { flushSync } from 'react-dom';
 import { ArrowRight, ArrowUpRight, FlaskConical, Minus, Plus, QrCode, Wallet } from 'lucide-react';
 import stakeThumb from '../../image/6.png';
-import { coinStakeLimits, depositMethodLabels, depositMethods, markets, previewCoinUpgrade, previewUpgrade, type Country, type DepositMethod, type InventoryItem, type Item, type PublicRound, type Round, type Snapshot, type StakeKind } from '@/lib/model';
+import wheelPointer from '../../image/7.png';
+import { coinStakeLimits, markets, previewCoinUpgrade, previewUpgrade, type Country, type InventoryItem, type Item, type PaymentMethodOption, type PublicRound, type Round, type Snapshot, type StakeKind } from '@/lib/model';
 import { gameHref, roundHref, type GameDraft } from '@/lib/game-draft';
 import { BrandLogo } from './site-shell';
 import { initialCatalogView, InventoryCards, TargetCatalog, type CatalogView } from './item-browser';
 import { BrandIcon, Coin, CoinMark, DepositHistory, ItemArt, LedgerTable, metric, odds, PageTitle, RoundTable, Slot, type Run, type SaleFeedback } from './ui';
 
-type Props = { state: Snapshot; run: Run; busy: boolean; login: () => void };
+type Props = { state: Snapshot; run: Run; busy: boolean; login: (next?: string) => void };
 type Quote = NonNullable<ReturnType<typeof previewUpgrade>>;
 type CoinLimits = NonNullable<ReturnType<typeof coinStakeLimits>>;
 type StakeSelection = {
   mode?: StakeKind;
-  item: { sourceId?: string; targetId?: string };
-  coins: { targetId?: string; amount?: string };
+  sourceId?: string;
+  targetId?: string;
+  amount?: string;
 };
 type AttemptView = { mode: StakeKind; source?: InventoryItem; target: Item; quote: Quote; inventory: InventoryItem[] };
 type Attempt = AttemptView & ({ stage: 'pending' } | { stage: 'spinning' | 'result'; round: Round; awardId: string | null });
@@ -32,8 +33,14 @@ const reducedMotionQuery = '(prefers-reduced-motion: reduce)';
 function readArenaMemory(key: string, draft: GameDraft): ArenaMemory | undefined {
   if (typeof window === 'undefined' || !window.matchMedia('(max-width: 740px)').matches || Object.values(draft).some(Boolean)) return;
   try {
-    const saved = JSON.parse(sessionStorage.getItem(key) ?? 'null') as ArenaMemory | null;
-    if (saved?.selection?.item && saved.selection.coins && saved.catalog?.filters && Number.isFinite(saved.scroll)) return saved;
+    const saved = JSON.parse(sessionStorage.getItem(key) ?? 'null') as (ArenaMemory & { selection: {
+      item?: Pick<StakeSelection, 'sourceId' | 'targetId'>; coins?: Pick<StakeSelection, 'targetId' | 'amount'>;
+    } }) | null;
+    if (!saved?.selection || !saved.catalog?.filters || !Number.isFinite(saved.scroll)) return;
+    const { mode, sourceId, targetId, amount, item, coins } = saved.selection;
+    const activeTarget = mode === 'coins' ? coins?.targetId : item?.targetId;
+    return { ...saved, selection: { mode, sourceId: sourceId ?? item?.sourceId,
+      targetId: targetId ?? activeTarget ?? item?.targetId ?? coins?.targetId, amount: amount ?? coins?.amount } };
   } catch { /* Storage may be unavailable in this browser. */ }
 }
 
@@ -65,7 +72,7 @@ function UpgradeWheel({ chance, round, spinning, onStop }: { chance?: number; ro
       <span className="wheel-track" />
       {chance !== undefined && chance > 0 && chance <= smallChanceBp && <span className="wheel-chance-end" />}
     </div>
-    <span className="wheel-pointer" aria-hidden="true" />
+    <Image className="wheel-pointer" src={wheelPointer} alt="" sizes="44px" draggable={false} />
     <div className="wheel-value">
       <Image src="/brand/favicon.png" width={96} height={96} alt="" />
       {chance !== undefined && <div className="wheel-odds"><span>Шанс успеха</span><strong>{odds(chance)}</strong></div>}
@@ -119,8 +126,9 @@ export function Upgrade({ state, run, busy, login, draft, holdRoundFeed, sale }:
   const [resumed] = useState(() => readArenaMemory(memoryKey, draft));
   const [selection, setSelection] = useState<StakeSelection>(() => resumed?.selection ?? ({
     mode: draft.mode,
-    item: { sourceId: draft.source, targetId: draft.mode === 'coins' ? draft.itemTarget : draft.target },
-    coins: { targetId: draft.mode === 'coins' ? draft.target : undefined, amount: draft.stake ? String(draft.stake) : undefined },
+    sourceId: draft.source,
+    targetId: draft.target ?? draft.itemTarget,
+    amount: draft.stake ? String(draft.stake) : undefined,
   }));
   const [attempt, setAttempt] = useState<Attempt | null>(null);
   const [saleId, setSaleId] = useState('');
@@ -140,12 +148,12 @@ export function Upgrade({ state, run, busy, login, draft, holdRoundFeed, sale }:
   const mode = selection.mode ?? (state.player && !owned.length ? 'coins' : 'item');
   const activeShelf = mobileShelf ?? (mode === 'coins' ? 'target' : 'inventory');
   const shelfTabs: ArenaShelf[] = mode === 'coins' ? ['target', 'inventory'] : ['inventory', 'target'];
-  const source = selection.item.sourceId ? owned.find(item => item.inventoryId === selection.item.sourceId) : owned[0];
+  const source = selection.sourceId ? owned.find(item => item.inventoryId === selection.sourceId) : owned[0];
   const eligible = state.catalog.filter(item => mode === 'coins' ? coinStakeLimits(item) : !source || previewUpgrade(source, item));
-  const selectedTarget = state.catalog.find(item => item.id === selection[mode].targetId);
+  const selectedTarget = state.catalog.find(item => item.id === selection.targetId);
   const target = selectedTarget ?? (state.player ? eligible[0] : undefined);
   const limits = target && mode === 'coins' ? coinStakeLimits(target) : null;
-  const amountText = selection.coins.amount ?? (limits ? String(limits.initial) : '');
+  const amountText = selection.amount ?? (limits ? String(limits.initial) : '');
   const stake = Number(amountText);
   const quote = target ? mode === 'coins' ? previewCoinUpgrade(target, stake) : source ? previewUpgrade(source, target) : null : null;
   const balance = state.player?.balance ?? 0;
@@ -275,30 +283,30 @@ export function Upgrade({ state, run, busy, login, draft, holdRoundFeed, sale }:
   function chooseMode(next: StakeKind) {
     if (next === mode) return;
     setSelection(current => ({
+      ...current,
       mode: next,
-      item: { sourceId: current.item.sourceId ?? source?.inventoryId, targetId: current.item.targetId ?? target?.id },
-      coins: { ...current.coins, targetId: current.coins.targetId ?? target?.id },
+      sourceId: current.sourceId ?? source?.inventoryId,
+      targetId: target?.id,
     }));
     setAttempt(null);
     setMobileShelf(undefined);
   }
 
   function chooseItem(sourceId: string, targetId?: string) {
-    setSelection(current => ({ ...current, mode: 'item', item: { sourceId, targetId },
-      coins: { ...current.coins, targetId: current.coins.targetId ?? (mode === 'coins' ? target?.id : undefined) } }));
+    setSelection(current => ({ ...current, mode: 'item', sourceId, targetId }));
     setAttempt(null);
     if (mode !== 'item') setMobileShelf(undefined);
   }
 
   function chooseTarget(item: Item, nextMode = mode) {
     setSelection(current => {
-      if (nextMode === 'item') return { ...current, item: { ...current.item, targetId: item.id } };
-      const { amount } = current.coins;
-      const keepAmount = current.coins.targetId === item.id || previewCoinUpgrade(item, Number(amount));
+      const { amount } = current;
+      const keepAmount = current.targetId === item.id || previewCoinUpgrade(item, Number(amount));
       return {
+        ...current,
         mode: nextMode,
-        item: { sourceId: current.item.sourceId ?? source?.inventoryId, targetId: current.item.targetId ?? (mode === 'item' ? target?.id : undefined) },
-        coins: { targetId: item.id, amount: keepAmount ? amount : undefined },
+        targetId: item.id,
+        amount: keepAmount ? amount : undefined,
       };
     });
     setAttempt(null);
@@ -306,7 +314,7 @@ export function Upgrade({ state, run, busy, login, draft, holdRoundFeed, sale }:
   }
 
   function setCoinAmount(amount: string) {
-    setSelection(current => ({ ...current, coins: { targetId: target?.id, amount } }));
+    setSelection(current => ({ ...current, targetId: target?.id, amount }));
   }
 
   function awardAsStake() {
@@ -327,7 +335,8 @@ export function Upgrade({ state, run, busy, login, draft, holdRoundFeed, sale }:
   function openShelf(event: ReactMouseEvent<HTMLAnchorElement>, shelf: ArenaShelf) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    focusShelf(shelf);
+    if (state.player) focusShelf(shelf);
+    else login();
   }
   const openTargetShelf = (event: ReactMouseEvent<HTMLAnchorElement>) => openShelf(event, 'target');
   const openInventoryShelf = (event: ReactMouseEvent<HTMLAnchorElement>) => openShelf(event, 'inventory');
@@ -371,7 +380,7 @@ export function Upgrade({ state, run, busy, login, draft, holdRoundFeed, sale }:
   } else if (!animating && (!target || (mode === 'coins' && !limits))) {
     primaryAction = <a href="#target-shelf" className="button primary" onClick={openTargetShelf}>Выбрать цель</a>;
   } else if (!animating && !state.player) {
-    primaryAction = <button className="button primary" disabled={busy || !state.demo} onClick={login}>Войти для апгрейда</button>;
+    primaryAction = <button className="button primary" disabled={busy} onClick={() => login()}>Войти для апгрейда</button>;
   } else if (!animating && !quote && mode === 'item' && target && coinStakeLimits(target)) {
     primaryAction = <button className="button primary" disabled={busy} onClick={() => chooseTarget(target, 'coins')}>Выбрать ставку Coins</button>;
   } else if (!animating && !quote) {
@@ -379,15 +388,15 @@ export function Upgrade({ state, run, busy, login, draft, holdRoundFeed, sale }:
       onClick={mode === 'item' ? openInventoryShelf : undefined}>Выбрать ставку</a>;
   } else if (!animating && missingCoins && target && quote) {
     primaryAction = <Link href={gameHref({ mode: 'coins', target: target.id, stake: quote.stake,
-      source: selection.item.sourceId ?? source?.inventoryId, itemTarget: selection.item.targetId }, '/deposit')} className="button primary">Пополнить Coins</Link>;
+      source: selection.sourceId ?? source?.inventoryId }, '/deposit')} className="button primary">Пополнить Coins</Link>;
   }
 
   return <>
     <header className="arena-heading"><h1><BrandLogo brand={state.brand} title /><span className="sr-only"> — Апгрейдер</span></h1></header>
     <section ref={gameBoard} id="game-board" className="upgrade-panel" aria-label="Игровое поле">
       <div className="arena-controls"><div className="stake-switch" role="group" aria-label="Вид ставки">
-        <button aria-pressed={displayMode === 'item'} disabled={locked} onClick={() => chooseMode('item')}><BrandIcon name="inventory" size={17} /> Предмет</button>
-        <button aria-pressed={displayMode === 'coins'} disabled={locked} onClick={() => chooseMode('coins')}><CoinMark size={18} /> Coins</button>
+        <button aria-pressed={displayMode === 'item'} disabled={locked} onClick={() => state.player ? chooseMode('item') : login(gameHref({ mode: 'item', target: target?.id }))}><BrandIcon name="inventory" size={17} /> Предмет</button>
+        <button aria-pressed={displayMode === 'coins'} disabled={locked} onClick={() => state.player ? chooseMode('coins') : login(gameHref({ mode: 'coins', target: target?.id }))}><CoinMark size={18} /> Coins</button>
       </div></div>
       <div className="upgrade-board">
         {displayMode === 'coins' ? <div className="slot coin-slot"><span className="slot-label coin-slot-label"><CoinMark size={16} /> Ставка Coins</span>
@@ -433,23 +442,26 @@ export function Upgrade({ state, run, busy, login, draft, holdRoundFeed, sale }:
         {state.player && <Link href="/inventory">Открыть <ArrowUpRight size={15} /></Link>}</div>
         {state.player ? <div className="arena-shelf-body inventory-shelf-body"><InventoryCards items={visibleInventory} sale={sale}
           selected={displayMode === 'item' ? displaySource?.inventoryId : undefined} staking={!locked && !banned} compact
-          onStake={item => chooseItem(item.inventoryId, selection.item.targetId ?? target?.id)} onSell={item => setSaleId(item.inventoryId)} /></div>
+          onStake={item => chooseItem(item.inventoryId, target?.id)} onSell={item => setSaleId(item.inventoryId)} /></div>
           : <div className="guest-inventory"><h3>Войди, чтобы открыть инвентарь</h3>
-            <button className="button primary" type="button" disabled={busy || !state.demo} onClick={login}>Войти в демо</button>
+            <button className="button primary" type="button" disabled={busy} onClick={() => login()}>Войти</button>
           </div>}
       </section>
       <section ref={targetShelf} id="target-shelf" tabIndex={-1} className="panel arena-shelf"><div className="arena-shelf-head"><h2>Предметы для апгрейда</h2></div>
         <TargetCatalog items={eligible} selected={displayTarget?.id} locked={locked} balance={mode === 'coins' ? state.player?.balance : undefined} view={catalogView} setView={setCatalogView}
-          searchRef={targetSearchInput} chooseTarget={item => chooseTarget(item)} />
+          searchRef={targetSearchInput} chooseTarget={item => {
+            if (state.player) chooseTarget(item);
+            else login(gameHref({ mode: 'coins', target: item.id }));
+          }} />
       </section>
     </div>
     {saleId && <SaleDialog item={owned.find(item => item.inventoryId === saleId)} busy={busy} banned={banned} run={run} onClose={() => setSaleId('')} />}
   </>;
 }
 
-export function PlayerGate({ state, login }: Pick<Props, 'state' | 'login'>) {
-  return <section className="panel access"><BrandIcon name="profile" size={25} /><h2>Войди в демо-аккаунт</h2><p>Тестовый профиль сохранится в этом браузере до выхода или окончания сессии.</p>
-    <button className="button primary" onClick={login} disabled={!state.demo}>Тестовый вход</button></section>;
+export function PlayerGate({ login }: Pick<Props, 'state' | 'login'>) {
+  return <section className="panel access"><BrandIcon name="profile" size={25} /><h2>Войди в аккаунт</h2>
+    <button className="button primary" onClick={() => login()}>Войти</button></section>;
 }
 
 function SaleDialog({ item, busy, banned, run, onClose }: { item?: InventoryItem; busy: boolean; banned: boolean; run: Run; onClose: () => void }) {
@@ -494,11 +506,14 @@ export function Inventory({ state, login, busy, run, sale }: Props & { sale?: Sa
 }
 
 export function DepositPage({ state, login, run, busy, draft }: Props & { draft: GameDraft }) {
-  const router = useRouter();
-  const [method, setMethod] = useState<DepositMethod>('mir');
+  const [options, setOptions] = useState<{ managed: boolean; methods: PaymentMethodOption[] }>();
+  const [optionsError, setOptionsError] = useState(false);
+  const [selected, setSelected] = useState('');
   const [country, setCountry] = useState<Country>('AM');
   const [amount, setAmount] = useState<string | null>(null);
-  const [outcome, setOutcome] = useState('succeeded');
+  const [checkout, setCheckout] = useState<{ method: PaymentMethodOption; managed: boolean; country: Country; amount: number } | null>(null);
+  const [checkoutError, setCheckoutError] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
   const market = markets[country];
   const returnStake = draft.mode === 'coins' && draft.target ? draft.stake : undefined;
   const returnTarget = returnStake ? state.catalog.find(item => item.id === draft.target) : undefined;
@@ -506,17 +521,57 @@ export function DepositPage({ state, login, run, busy, draft }: Props & { draft:
   const amountText = amount ?? String(shortfall ? Math.min(10_000, Math.ceil(shortfall / market.coinsPerUnit)) : 500);
   const units = Number(amountText);
   const valid = Number.isInteger(units) && units >= 1 && units <= 10_000;
+  const banned = Boolean(state.me?.banned_at);
+  const method = options?.methods.find(option => option.id === selected) ?? options?.methods[0];
+  const signedIn = Boolean(state.player);
+
+  useEffect(() => {
+    if (!signedIn || !state.demo) return;
+    const controller = new AbortController();
+    let loading = false;
+    async function refreshMethods() {
+      if (loading || document.visibilityState === 'hidden') return;
+      loading = true;
+      try {
+        const response = await fetch('/api/payment-methods', { signal: controller.signal, cache: 'no-store' });
+        if (!response.ok) throw new Error('Payment methods unavailable');
+        setOptions(await response.json());
+        setOptionsError(false);
+      } catch {
+        if (!controller.signal.aborted) setOptionsError(true);
+      } finally { loading = false; }
+    }
+    void refreshMethods();
+    window.addEventListener('focus', refreshMethods);
+    const timer = window.setInterval(refreshMethods, 7000);
+    return () => { controller.abort(); window.clearInterval(timer); window.removeEventListener('focus', refreshMethods); };
+  }, [signedIn, state.demo]);
+
+  useEffect(() => {
+    if (checkout && !dialog.current?.open) dialog.current?.showModal();
+  }, [checkout]);
+
+  function openCheckout(event: FormEvent) {
+    event.preventDefault();
+    if (!valid || !state.demo || banned || busy || !method || !options || optionsError) return;
+    setCheckoutError(false);
+    setCheckout({ country, method, managed: options.managed, amount: units });
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!valid || !state.demo) return;
-    const payment = await run({ type: 'deposit', country, amount: units, outcome, method }, outcome === 'succeeded' ? 'Тестовые Coins зачислены.' : 'Тестовое пополнение сохранено в истории.');
-    if (payment && outcome === 'succeeded' && returnStake) {
-      if (units * market.coinsPerUnit >= shortfall) router.push(gameHref(draft));
-      else setAmount(null);
-    }
+    if (!checkout || busy || banned) return;
+    setCheckoutError(false);
+    const payment = await run({ type: 'deposit', country: checkout.country, amount: checkout.amount,
+      method: checkout.method.kind, ...(checkout.managed && { methodId: checkout.method.id }) });
+    if (!payment) { setCheckoutError(true); return; }
+    setAmount(null);
+    dialog.current?.close();
   }
-  return <><PageTitle title="Пополнение" detail="Симуляция платежа и зачисления Coins." action={<span className="badge demo"><FlaskConical size={14} /> Тестовые платежи</span>} />
-    {!state.player ? <PlayerGate state={state} login={login} /> : !state.demo ? <p className="notice warning">Тестовые пополнения отключены.</p> : <form className="panel form-panel" onSubmit={submit}>
+
+  return <><PageTitle title="Пополнение" detail="Тестовая заявка на зачисление Coins." action={<span className="badge demo"><FlaskConical size={14} /> Тестовые платежи</span>} />
+    {!state.player ? <PlayerGate state={state} login={login} /> : !state.demo ? <p className="notice warning">Тестовые пополнения отключены.</p> : <>
+      <form className="panel form-panel" onSubmit={openCheckout}>
       <div className="section-head"><h2>Параметры платежа</h2><Wallet size={20} /></div>
       {returnStake && <div className="deposit-stake">
         {returnTarget && <strong>{returnTarget.label}</strong>}
@@ -525,22 +580,40 @@ export function DepositPage({ state, login, run, busy, draft }: Props & { draft:
       </div>}
       <fieldset className="deposit-methods" disabled={busy || !!state.me?.banned_at}>
         <legend>Способ пополнения</legend>
-        <div>{depositMethods.map(value => <label key={value}>
-          <input type="radio" name="payment-method" value={value} checked={method === value} onChange={() => setMethod(value)} />
-          <span>{value === 'sbp' ? <QrCode size={20} aria-hidden="true" /> : <BrandIcon name={value === 'mir' ? 'deposit' : 'coins'} size={22} />}
-            {depositMethodLabels[value]}</span>
+        <div>{options?.methods.map(option => <label key={option.id}>
+          <input type="radio" name="payment-method" value={option.id} checked={method?.id === option.id} onChange={() => setSelected(option.id)} />
+          <span>{option.kind === 'sbp' ? <QrCode size={20} aria-hidden="true" /> : <BrandIcon name={option.kind === 'mir' ? 'deposit' : 'coins'} size={22} />}
+            {option.name}</span>
         </label>)}</div>
       </fieldset>
+      {!method && <p role="status">{optionsError || options ? 'Сейчас нет доступных способов пополнения.' : 'Загружаем способы пополнения…'}</p>}
       <label>Страна<select value={country} onChange={event => setCountry(event.target.value as Country)}>
         {Object.entries(markets).map(([id, entry]) => <option key={id} value={id}>{entry.label} · {entry.currency}</option>)}</select></label>
       <label>Сумма, {market.currency}<input required type="number" min="1" max="10000" step="1" value={amountText} onChange={event => setAmount(event.target.value)} /></label>
-      <label>Тестовый исход<select value={outcome} onChange={event => setOutcome(event.target.value)}>
-        <option value="succeeded">Успешно</option><option value="failed">Ошибка провайдера</option><option value="cancelled">Отмена</option>
-      </select></label>
-      <div className="form-total"><span>К зачислению при успехе</span><Coin amount={valid ? units * market.coinsPerUnit : 0} /></div>
-      <button className="button primary" disabled={!valid || busy || !!state.me?.banned_at}>Симулировать платёж <ArrowRight size={16} /></button>
+      <div className="form-total"><span>К зачислению после подтверждения</span><Coin amount={valid ? units * market.coinsPerUnit : 0} /></div>
+      <button className="button primary" disabled={!valid || busy || banned || !method || optionsError}>Перейти к оплате <ArrowRight size={16} /></button>
       {returnStake && <Link href={gameHref(draft)} className="button secondary">Вернуться к ставке</Link>}
-    </form>}</>;
+      </form>
+      {state.player.deposits.length > 0 && <section className="panel shelf"><h2>История пополнений</h2><DepositHistory list={state.player.deposits} /></section>}
+      {checkout && <dialog ref={dialog} className="panel player-dialog" aria-labelledby="checkout-title" onClose={() => setCheckout(null)}
+        onCancel={event => { if (busy) event.preventDefault(); }}>
+        <form className="form-panel" autoComplete="off" noValidate onSubmit={submit}>
+          <div className="section-head"><h2 id="checkout-title">Тестовая оплата</h2><span className="badge demo">Sandbox</span></div>
+          <div className="form-total"><span>{checkout.method.name}</span><strong>{metric(checkout.amount)} {markets[checkout.country].currency}</strong></div>
+          {checkout.method.kind === 'mir' && <>
+            <p className="checkout-help">Используй вымышленные значения. Поля карты остаются в браузере.</p>
+            <label>Тестовый номер карты<input type="text" autoComplete="off" placeholder="Любое тестовое значение" maxLength={64} /></label>
+            <div className="checkout-fields">
+              <label>Дата<input type="text" autoComplete="off" placeholder="ММ/ГГ" maxLength={32} /></label>
+              <label>CVV<input type="text" autoComplete="off" placeholder="123" maxLength={16} /></label>
+            </div>
+          </>}
+          {checkoutError && <p className="notice error" role="alert">Не удалось отправить заявку. Повтори отправку.</p>}
+          <button className="button primary" disabled={busy || banned}>{busy ? 'Отправляем…' : 'Отправить на подтверждение'}</button>
+          <button className="button secondary" type="button" disabled={busy} onClick={() => dialog.current?.close()}>Отмена</button>
+        </form>
+      </dialog>}
+    </>}</>;
 }
 
 export function History({ state, login }: Props) {

@@ -1,10 +1,14 @@
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
-import { accountBlockedMessage, depositMethods, itemKinds, markets, previewCoinUpgrade, previewUpgrade, type Actor, type Item, type Round } from '../model';
+import { accountBlockedMessage, withdrawalBlockedMessage, depositMethods, itemKinds, markets, previewCoinUpgrade, previewUpgrade, type Actor, type Deposit, type Item, type Round } from '../model';
+import { roundHref } from '../game-draft';
+import { notificationBroadcastLimits } from '../notifications';
 import { applyCoins, applyWagerProgress } from './balance';
 import { brand, Rejected, transaction } from './db';
 import { recordEvent } from './events';
+import { broadcastPlayerNotification, notifyPlayer } from './notifications';
+import { paymentMethods } from './payment-methods';
 import { demoEnabled } from './session';
 
 const id = z.uuid();
@@ -14,12 +18,14 @@ const price = z.number().int().min(1).max(10_000_000);
 const multiplier = z.number().int().min(0).max(10_000);
 const reason = z.string().trim().min(3).max(240);
 const key = { key: id };
+const coinsText = (value: number) => `${new Intl.NumberFormat('ru-RU').format(value)} Coins`;
 export const actionSchema = z.discriminatedUnion('type', [
   z.object({ ...key, type: z.literal('upgrade'), inventoryId: id, target: itemId, quote: z.string().max(240) }),
   z.object({ ...key, type: z.literal('upgrade_coins'), target: itemId, stake: price, quote: z.string().max(240) }),
   z.object({ ...key, type: z.literal('sell'), inventoryId: id, price }),
-  z.object({ ...key, type: z.literal('deposit'), country: z.enum(['AM', 'PL', 'BR']), amount: z.number().int().min(1).max(10_000),
-    outcome: z.enum(['succeeded', 'failed', 'cancelled']), method: z.enum(depositMethods).optional() }),
+  z.strictObject({ ...key, type: z.literal('deposit'), country: z.enum(['AM', 'PL', 'BR']), amount: z.number().int().min(1).max(10_000),
+    method: z.enum(depositMethods), methodId: itemId.optional() }),
+  z.strictObject({ ...key, type: z.literal('review_deposit'), depositId: id, decision: z.enum(['approve', 'reject']) }),
   z.object({ ...key, type: z.literal('refund'), depositId: id, reason }),
   z.object({ ...key, type: z.literal('bonus'), userId: id, coins: price, multiplier: multiplier.optional(), reason }),
   z.object({ ...key, type: z.literal('edit_wager'), userId: id, wagerId: id, multiplier, reason }),
@@ -27,9 +33,13 @@ export const actionSchema = z.discriminatedUnion('type', [
   z.object({ ...key, type: z.literal('restrict_withdrawal'), userId: id, blocked: z.boolean(), reason }),
   z.object({ ...key, type: z.literal('item'), id: itemId, label: z.string().trim().min(2).max(80), kind: z.enum(itemKinds), tier, price, active: z.boolean(), reason }),
   z.object({ ...key, type: z.literal('prices'), rows: z.array(z.object({ id: itemId, price, tier })).min(1).max(250), reason }),
+  z.strictObject({ ...key, type: z.literal('notification_broadcast'),
+    title: z.string().trim().min(1).max(notificationBroadcastLimits.title),
+    detail: z.string().trim().min(1).max(notificationBroadcastLimits.detail) }),
 ]);
 type Action = z.infer<typeof actionSchema>;
-const isAdminAction = (type: Action['type']) => ['refund', 'bonus', 'edit_wager', 'moderate', 'restrict_withdrawal', 'item', 'prices'].includes(type);
+const isAdminAction = (type: Action['type']) => ['review_deposit', 'refund', 'bonus', 'edit_wager', 'moderate', 'restrict_withdrawal',
+  'item', 'prices', 'notification_broadcast'].includes(type);
 
 async function ownedItem(client: PoolClient, userId: string, inventoryId: string) {
   const { rows: [row] } = await client.query<{ item_id: string }>(`SELECT item_id FROM inventory
@@ -67,35 +77,47 @@ async function upgrade(client: PoolClient, userId: string, action: Extract<Actio
     awardId = award.id;
   }
   await recordEvent(client, userId, 'upgrade_complete', { round_id: round.id, won: round.won, source_price: round.source_price, stake_kind: round.stake_kind });
+  await notifyPlayer(client, userId, { category: 'round', tone: round.won ? 'success' : 'info',
+    title: round.won ? 'Апгрейд завершён' : 'Апгрейд не удался',
+    detail: round.won ? `${round.target_label} добавлен в инвентарь.`
+      : round.stake_kind === 'coins' ? `Списано ${coinsText(round.source_price)}.` : `Списан предмет ${round.source_label}.`, href: roundHref(round.id) });
   return { round, awardId };
 }
 
 async function sell(client: PoolClient, userId: string, action: Extract<Action, { type: 'sell' }>) {
   const itemId = await ownedItem(client, userId, action.inventoryId);
-  const { rows: [item] } = await client.query<{ price: number }>('SELECT price FROM items WHERE brand_id = $1 AND id = $2 FOR SHARE', [brand(), itemId]);
+  const { rows: [item] } = await client.query<{ price: number; label: string }>('SELECT price, label FROM items WHERE brand_id = $1 AND id = $2 FOR SHARE', [brand(), itemId]);
   if (item.price !== action.price) throw new Rejected('Цена изменилась. Проверь новую сумму.', 409);
   await client.query(`UPDATE inventory SET state = 'sold' WHERE brand_id = $1 AND id = $2`, [brand(), action.inventoryId]);
   const balance = await applyCoins(client, userId, item.price, 'sell', action.inventoryId);
   await recordEvent(client, userId, 'inventory_sell', { inventory_id: action.inventoryId, coins: item.price });
+  await notifyPlayer(client, userId, { category: 'inventory', tone: 'success', title: 'Предмет продан',
+    detail: `${item.label} · +${coinsText(item.price)}`, href: '/history' });
   return { balance };
 }
 
 async function deposit(client: PoolClient, userId: string, action: Extract<Action, { type: 'deposit' }>) {
   if (!demoEnabled()) throw new Rejected('Тестовые пополнения отключены.', 403);
+  const { methods, managed } = await paymentMethods(client);
+  const method = methods.find(option => option.id === (action.methodId ?? action.method) && option.kind === action.method);
+  if (!method) throw new Rejected('Этот способ пополнения сейчас недоступен. Выбери другой способ.', 409);
   const market = markets[action.country];
   const coins = market.coinsPerUnit * action.amount;
   const amountMinor = action.amount * 100;
-  const { rows: [payment] } = await client.query<{ id: string; is_first: boolean }>(`INSERT INTO deposits
-    (brand_id, user_id, provider, country, currency, amount_minor, coins, state, method, is_first)
-    VALUES ($1, $2, 'sandbox', $3, $4, $5, $6, $7, $8,
-      $7 = 'succeeded' AND NOT EXISTS (SELECT 1 FROM deposits WHERE brand_id = $1 AND user_id = $2 AND is_first))
-    RETURNING id, is_first`, [brand(), userId, action.country, market.currency, amountMinor, coins, action.outcome, action.method ?? null]);
-  const data = { deposit_id: payment.id, country: action.country, currency: market.currency, amount_minor: amountMinor, coins,
-    ...(action.method ? { payment_method: action.method } : {}) };
-  if (action.outcome === 'succeeded') await applyCoins(client, userId, coins, 'deposit', payment.id);
-  await recordEvent(client, userId, `deposit_${action.outcome}`, data);
-  if (payment.is_first) await recordEvent(client, userId, 'first_deposit', data);
-  return { depositId: payment.id, first: payment.is_first };
+  const { rows: [payment] } = await client.query<Deposit>(`INSERT INTO deposits
+    (brand_id, user_id, provider, country, currency, amount_minor, coins, state, method, method_id, method_name)
+    VALUES ($1, $2, 'sandbox', $3, $4, $5, $6, 'pending', $7, $8, $9) RETURNING *`,
+  [brand(), userId, action.country, market.currency, amountMinor, coins, action.method, managed ? method.id : null, managed ? method.name : null]);
+  await recordEvent(client, userId, 'deposit_pending', depositEvent(payment));
+  await notifyPlayer(client, userId, { category: 'payment', tone: 'pending', title: 'Заявка на пополнение принята',
+    detail: 'Ожидаем подтверждения в админке.', href: '/deposit' });
+  return { depositId: payment.id, state: payment.state };
+}
+
+function depositEvent(payment: Deposit) {
+  return { deposit_id: payment.id, country: payment.country, currency: payment.currency,
+    amount_minor: payment.amount_minor, coins: payment.coins, ...(payment.method ? { payment_method: payment.method } : {}),
+    ...(payment.method_id ? { payment_method_id: payment.method_id } : {}) };
 }
 
 async function audit(client: PoolClient, adminId: string, targetId: string | null, action: string, reason: string, details: object) {
@@ -110,18 +132,55 @@ async function lockPlayer(client: PoolClient, userId: string) {
 
 async function applyAdminAction(client: PoolClient, actorId: string, action: Action) {
   switch (action.type) {
+    case 'notification_broadcast': {
+      const { title, detail } = action;
+      const recipients = await broadcastPlayerNotification(client, title, detail);
+      if (!recipients) throw new Rejected('Пока нет аккаунтов игроков.', 409);
+      await audit(client, actorId, null, 'notification_broadcast', title, { title, detail, recipients });
+      return { recipients };
+    }
+    case 'review_deposit': {
+      const { rows: [owner] } = await client.query<{ user_id: string }>(`SELECT user_id FROM deposits
+        WHERE brand_id = $1 AND id = $2 AND provider = 'sandbox'`, [brand(), action.depositId]);
+      if (!owner) throw new Rejected('Тестовая заявка не найдена.', 404);
+      await lockPlayer(client, owner.user_id);
+      const approved = action.decision === 'approve';
+      const { rows: [payment] } = await client.query<Deposit>(`UPDATE deposits d SET state = $3, reviewed_at = clock_timestamp(),
+        is_first = $3 = 'succeeded' AND NOT EXISTS (SELECT 1 FROM deposits prior
+          WHERE prior.brand_id = d.brand_id AND prior.user_id = d.user_id AND prior.is_first)
+        WHERE d.brand_id = $1 AND d.id = $2 AND d.provider = 'sandbox' AND d.state = 'pending' RETURNING d.*`,
+      [brand(), action.depositId, approved ? 'succeeded' : 'failed']);
+      if (!payment) throw new Rejected('По этой заявке уже принято решение.', 409);
+      if (approved) await applyCoins(client, owner.user_id, payment.coins, 'deposit', payment.id);
+      const details = depositEvent(payment);
+      await recordEvent(client, owner.user_id, `deposit_${payment.state}`, details, false, payment.reviewed_at);
+      if (payment.is_first) await recordEvent(client, owner.user_id, 'first_deposit', details, false, payment.reviewed_at);
+      else if (approved) await recordEvent(client, owner.user_id, 'repeat_deposit', details, true, payment.reviewed_at);
+      await audit(client, actorId, owner.user_id, approved ? 'deposit_approved' : 'deposit_rejected',
+        approved ? 'Тестовая заявка одобрена' : 'Тестовая заявка отклонена', details);
+      await notifyPlayer(client, owner.user_id, { category: 'payment', tone: approved ? 'success' : 'error',
+        title: approved ? 'Баланс пополнен' : 'Пополнение отклонено',
+        detail: approved ? `+${coinsText(payment.coins)} зачислено` : 'Статус заявки есть в истории пополнений.', href: '/deposit' });
+      return { depositId: payment.id, state: payment.state, first: payment.is_first };
+    }
     case 'moderate': {
       await lockPlayer(client, action.userId);
-      await client.query(`UPDATE users SET banned_at = CASE WHEN $3 THEN COALESCE(banned_at, now()) ELSE NULL END
-        WHERE brand_id = $1 AND id = $2`, [brand(), action.userId, action.banned]);
+      const changed = await client.query(`UPDATE users SET banned_at = CASE WHEN $3 THEN now() ELSE NULL END
+        WHERE brand_id = $1 AND id = $2 AND (banned_at IS NOT NULL) <> $3`, [brand(), action.userId, action.banned]);
       await audit(client, actorId, action.userId, action.banned ? 'ban' : 'unban', action.reason, {});
+      if (changed.rowCount) await recordEvent(client, action.userId, 'account_moderated', { enabled: action.banned }, true);
+      if (changed.rowCount) await notifyPlayer(client, action.userId, { category: 'account', tone: action.banned ? 'warning' : 'info',
+        title: action.banned ? 'Аккаунт заблокирован' : 'Аккаунт разблокирован', detail: action.banned ? accountBlockedMessage : null, href: '/profile' });
       return { ok: true };
     }
     case 'restrict_withdrawal': {
       await lockPlayer(client, action.userId);
-      await client.query(`UPDATE users SET withdrawal_blocked_at = CASE WHEN $3 THEN COALESCE(withdrawal_blocked_at, now()) ELSE NULL END
-        WHERE brand_id = $1 AND id = $2`, [brand(), action.userId, action.blocked]);
+      const changed = await client.query(`UPDATE users SET withdrawal_blocked_at = CASE WHEN $3 THEN now() ELSE NULL END
+        WHERE brand_id = $1 AND id = $2 AND (withdrawal_blocked_at IS NOT NULL) <> $3`, [brand(), action.userId, action.blocked]);
       await audit(client, actorId, action.userId, action.blocked ? 'withdrawal_block' : 'withdrawal_unblock', action.reason, {});
+      if (changed.rowCount) await recordEvent(client, action.userId, 'withdrawal_restricted', { enabled: action.blocked }, true);
+      if (changed.rowCount) await notifyPlayer(client, action.userId, { category: 'account', tone: action.blocked ? 'warning' : 'info',
+        title: action.blocked ? 'Вывод ограничен' : 'Ограничение на вывод снято', detail: action.blocked ? withdrawalBlockedMessage : null, href: '/withdraw' });
       return { ok: true };
     }
     case 'bonus': {
@@ -133,6 +192,9 @@ async function applyAdminAction(client: PoolClient, actorId: string, action: Act
         VALUES ($1, $2, $3, $4, $5)`, [brand(), wagerId, action.userId, action.coins, multiplierHundredths]);
       await audit(client, actorId, action.userId, 'bonus', action.reason,
         { coins: action.coins, wager_id: wagerId, multiplier_hundredths: multiplierHundredths });
+      await recordEvent(client, action.userId, 'bonus_credited', { coins: action.coins, wager_id: wagerId, multiplier_hundredths: multiplierHundredths }, true);
+      await notifyPlayer(client, action.userId, { category: 'bonus', tone: 'success', title: 'Бонус начислен',
+        detail: `+${coinsText(action.coins)} на бонусный баланс`, href: '/profile' });
       return { balance, wagerId };
     }
     case 'edit_wager': {
@@ -145,18 +207,23 @@ async function applyAdminAction(client: PoolClient, actorId: string, action: Act
         WHERE brand_id = $1 AND user_id = $2 AND id = $3`, [...params, action.multiplier]);
       await audit(client, actorId, action.userId, 'wager_edit', action.reason,
         { wager_id: action.wagerId, previous_multiplier_hundredths: wager.multiplier_hundredths, multiplier_hundredths: action.multiplier });
+      await recordEvent(client, action.userId, 'wager_edited', { wager_id: action.wagerId, multiplier_hundredths: action.multiplier }, true);
+      await notifyPlayer(client, action.userId, { category: 'bonus', tone: 'info', title: 'Условия бонуса обновлены',
+        detail: 'Текущий вейджер можно проверить в профиле.', href: '/profile' });
       return { ok: true };
     }
     case 'refund': {
       const { rows: [owner] } = await client.query<{ user_id: string }>(`SELECT user_id FROM deposits WHERE brand_id = $1 AND id = $2`, [brand(), action.depositId]);
       if (!owner) throw new Rejected('Пополнение не найдено.', 404);
       await lockPlayer(client, owner.user_id);
-      const { rows: [payment] } = await client.query<{ coins: number }>(`UPDATE deposits SET state = 'refunded', refunded_at = now()
-        WHERE brand_id = $1 AND id = $2 AND state = 'succeeded' RETURNING coins`, [brand(), action.depositId]);
+      const { rows: [payment] } = await client.query<Deposit>(`UPDATE deposits SET state = 'refunded', refunded_at = clock_timestamp()
+        WHERE brand_id = $1 AND id = $2 AND state = 'succeeded' RETURNING *`, [brand(), action.depositId]);
       if (!payment) throw new Rejected('Возврат возможен для успешного пополнения один раз.', 409);
       await applyCoins(client, owner.user_id, -payment.coins, 'refund', action.depositId);
       await audit(client, actorId, owner.user_id, 'refund', action.reason, { deposit_id: action.depositId, coins: payment.coins });
-      await recordEvent(client, owner.user_id, 'deposit_refunded', { deposit_id: action.depositId, coins: payment.coins });
+      await recordEvent(client, owner.user_id, 'deposit_refunded', depositEvent(payment), false, payment.refunded_at);
+      await notifyPlayer(client, owner.user_id, { category: 'payment', tone: 'info', title: 'Пополнение возвращено',
+        detail: `${coinsText(payment.coins)} списано при возврате`, href: '/deposit' });
       return { ok: true };
     }
     case 'item': {

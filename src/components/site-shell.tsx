@@ -1,11 +1,11 @@
 'use client';
 
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, type MouseEvent, type ReactNode } from 'react';
 import Image from 'next/image';
 import Link from 'next/link';
-import { Activity, ArrowUpRight, Zap } from 'lucide-react';
+import { Activity, Zap } from 'lucide-react';
 import type { Brand, PublicRound, Snapshot } from '@/lib/model';
-import { BrandIcon, Coin, ItemArt, metric, odds, type SaleFeedback } from './ui';
+import { BrandIcon, Coin, ItemArt, odds } from './ui';
 
 export function BrandLogo({ brand, title = false }: { brand?: Brand; title?: boolean }) {
   const label = brand?.label ?? 'SkinBump';
@@ -43,18 +43,23 @@ function SiteFooter({ brand }: { brand?: Brand }) {
         <p>Апгрейд виртуальных предметов {brand?.game ?? 'Rust'}.</p></div>
       <nav aria-label="Игра"><h2>Игра</h2><Link href="/">Апгрейд</Link><Link href="/inventory">Инвентарь</Link><Link href="/history">История раундов</Link></nav>
       <nav aria-label="Аккаунт"><h2>Аккаунт</h2><Link href="/profile">Профиль</Link><Link href="/deposit">Пополнение</Link><Link href="/withdraw">Вывод</Link></nav>
-      <nav aria-label="Управление"><h2>Управление</h2><Link href="/admin">Админка <ArrowUpRight size={14} aria-hidden="true" /></Link></nav>
     </div>
     <div className="site-footer-base"><span>© {new Date().getFullYear()} {brand?.label ?? 'SkinBump'}</span><span>Coins · тестовая валюта</span></div>
   </footer>;
 }
 
-export function SiteShell({ path, state, roundFeed, busy, login, sale, children }: {
-  path: string; state?: Snapshot; roundFeed: PublicRound[]; busy: boolean; login: () => void; sale?: SaleFeedback; children: ReactNode;
+export function SiteShell({ path, state, roundFeed, busy, login, notifications, children }: {
+  path: string; state?: Snapshot; roundFeed: PublicRound[]; busy: boolean; login: (next?: string) => void; notifications?: ReactNode; children: ReactNode;
 }) {
   const shell = useRef<HTMLDivElement>(null);
   const loggedIn = state?.me?.role === 'player' && state.player;
   const game = path === '';
+
+  function guestNavigation(event: MouseEvent<HTMLAnchorElement>, href: string) {
+    if (!game || loggedIn || href === '/' || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    login(href);
+  }
 
   useEffect(() => {
     const element = shell.current;
@@ -128,17 +133,16 @@ export function SiteShell({ path, state, roundFeed, busy, login, sale, children 
             <Image src="/brand/favicon-64.png" alt="" width={29} height={29} /> : <Zap size={24} aria-hidden="true" />}</span>
         </Link>
         <nav className="site-nav" aria-label="Главное меню">{navigation.map(([href, label, icon]) =>
-          <Link key={href} href={href} aria-current={isCurrent(href, path) ? 'page' : undefined}><BrandIcon name={icon} size={18} />{label}</Link>)}</nav>
+          <Link key={href} href={href} onClick={event => guestNavigation(event, href)} aria-current={isCurrent(href, path) ? 'page' : undefined}><BrandIcon name={icon} size={18} />{label}</Link>)}</nav>
         <div className="site-account">{loggedIn ? <>
-          <div className="site-balance" aria-label="Баланс Coins"><Coin amount={loggedIn.balance} />
-            <div className="balance-feedback" role="status">{sale && <span>+{metric(sale.item.price)} Coins</span>}</div>
-          </div>
+          <div className="site-balance" aria-label="Баланс Coins"><Coin amount={loggedIn.balance} /></div>
           <Link className="site-icon site-topup" href="/deposit" aria-label="Пополнить" title="Пополнить" aria-current={path === 'deposit' ? 'page' : undefined}>
             <BrandIcon name="deposit" size={18} /><span>Пополнить</span></Link>
           <Link className="site-icon" href="/withdraw" aria-label="Вывод" title="Вывод" aria-current={path === 'withdraw' ? 'page' : undefined}>
             <BrandIcon name="withdraw" size={18} /><span>Вывод</span></Link>
-        </> : <button className="button primary site-login" onClick={login} disabled={busy || !state?.demo}>
-          <BrandIcon name="login" size={19} /> Войти в демо
+          {notifications}
+        </> : <button className="button primary site-login" onClick={() => login()} disabled={busy || !state}>
+          <BrandIcon name="login" size={19} /> Войти
         </button>}</div>
       </div>
     </header>
@@ -148,7 +152,7 @@ export function SiteShell({ path, state, roundFeed, busy, login, sale, children 
     </div>
     <SiteFooter brand={state?.brand} />
     <nav className="site-tabbar" aria-label="Меню внизу экрана">{mobileNavigation.map(([href, label, icon]) =>
-      <Link key={href} href={href} aria-current={isCurrent(href, path) ? 'page' : undefined}><BrandIcon name={icon} size={23} /><span>{label}</span></Link>)}</nav>
+      <Link key={href} href={href} onClick={event => guestNavigation(event, href)} aria-current={isCurrent(href, path) ? 'page' : undefined}><BrandIcon name={icon} size={23} /><span>{label}</span></Link>)}</nav>
   </div>;
 }
 

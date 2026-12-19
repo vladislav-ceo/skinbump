@@ -1,10 +1,12 @@
 'use client';
 
 import { useEffect, useState, type FormEvent } from 'react';
-import Link from 'next/link';
+import { AdminLink as Link, useAdminRouting } from './admin-routing';
 import { Activity, ArrowUpRight, CircleDollarSign, Package, Search, Target, Users, Wallet } from 'lucide-react';
 import { depositMethodLabels, itemKinds, kindLabels, markets, type AdminPlayer, type AdminSnapshot, type BonusWager, type FtdDelivery, type Item } from '@/lib/model';
+import { notificationBroadcastLimits, type NotificationBroadcasts } from '@/lib/notifications';
 import { baseDimensions } from '@/lib/tracking';
+import { AdminDocs } from './admin-docs';
 import { Coin, date, DepositHistory, Empty, ItemCard, LedgerTable, metric, PageTitle, paymentState, RoundTable, type Run } from './ui';
 
 const labels: Record<string, [string, string]> = {
@@ -19,22 +21,24 @@ const labels: Record<string, [string, string]> = {
 };
 const auditLabels: Record<string, string> = { ban: 'Блокировка', unban: 'Разблокировка', bonus: 'Начисление бонуса',
   wager_edit: 'Изменение вейджера', withdrawal_block: 'Запрет вывода', withdrawal_unblock: 'Снятие запрета вывода',
-  item_update: 'Карточка каталога', price_import: 'Импорт цен', refund: 'Возврат' };
+  item_update: 'Карточка каталога', price_import: 'Импорт цен', refund: 'Возврат',
+  deposit_approved: 'Пополнение одобрено', deposit_rejected: 'Пополнение отклонено', notification_broadcast: 'Общее уведомление' };
 const deliveryLabels: Record<string, string> = { pending: 'Ожидает', retry: 'Повтор', sent: 'Отправлено', failed: 'Ошибка' };
-const deliveryNames: Record<string, string> = { ads: 'Реклама', analytics: 'Аналитика', keitaro: 'Keitaro' };
+const deliveryNames: Record<string, string> = { ads: 'Реклама', analytics: 'Аналитика', keitaro: 'Keitaro', control_center: 'Control Center' };
 
 function useAdminDetail<T>(path: string, id: string, refresh: number) {
+  const { api } = useAdminRouting();
   const [result, setResult] = useState<{ id: string; data?: T; error?: string }>();
   useEffect(() => {
     if (!id) return;
     const controller = new AbortController();
-    fetch(`/api/admin/${path}/${encodeURIComponent(id)}`, { signal: controller.signal, cache: 'no-store' }).then(async response => {
+    fetch(`${api}/${path}/${encodeURIComponent(id)}`, { signal: controller.signal, cache: 'no-store' }).then(async response => {
       const body = await response.json();
       if (!response.ok) throw new Error(body.error);
       setResult({ id, data: body });
     }).catch(error => { if (error.name !== 'AbortError') setResult({ id, error: error.message }); });
     return () => controller.abort();
-  }, [path, id, refresh]);
+  }, [api, path, id, refresh]);
   return result?.id === id ? result : undefined;
 }
 
@@ -164,7 +168,7 @@ function UsersPanel({ data, run, busy, refresh }: { data: AdminSnapshot; run: Ru
   </div>;
 }
 
-function Payments({ data, run, busy, refresh }: { data: AdminSnapshot; run: Run; busy: boolean; refresh: number }) {
+function Payments({ data, run, busy, refresh, reload }: { data: AdminSnapshot; run: Run; busy: boolean; refresh: number; reload: () => void }) {
   const [selection, setSelection] = useState('');
   const [activeFtd, showFtd] = useState('');
   const [refreshFtd, setRefreshFtd] = useState(0);
@@ -180,13 +184,18 @@ function Payments({ data, run, busy, refresh }: { data: AdminSnapshot; run: Run;
     {entry && <form className="panel form-panel" onSubmit={refund}><h2>Возврат · {entry.name}</h2>
       <p>С баланса будет списано {metric(entry.coins)} Coins.</p><label>Причина<input required minLength={3} maxLength={240} name="reason" /></label>
       <div className="actions"><button className="button primary" disabled={busy}>Провести возврат</button><button type="button" className="button secondary" onClick={() => setSelection('')}>Закрыть</button></div></form>}
-    <section className="panel shelf"><h2>Пополнения Sandbox</h2>{data.deposits.length ? <div className="table-wrap"><table>
+    <section className="panel shelf"><div className="section-head"><h2>Пополнения Sandbox</h2>
+      <button type="button" className="button secondary small" onClick={reload} disabled={busy}>Обновить заявки</button></div>{data.deposits.length ? <div className="table-wrap"><table>
       <thead><tr><th>Игрок</th><th>Страна</th><th>Способ</th><th>Сумма</th><th>Coins</th><th>Статус</th><th>Время</th><th>Действие</th></tr></thead>
       <tbody>{data.deposits.map(item => <tr key={item.id}><td>{item.name}<small className="row-id">{item.id}</small></td>
-        <td>{markets[item.country]?.label ?? item.country}</td><td>{item.method ? depositMethodLabels[item.method] : '—'}</td>
+        <td>{markets[item.country]?.label ?? item.country}</td><td>{item.method_name ?? (item.method ? depositMethodLabels[item.method] : '—')}</td>
         <td>{metric(item.amount_minor / 100)} {item.currency}</td><td>{metric(item.coins)}</td>
         <td>{paymentState[item.state]} {item.is_first && <span className="badge">FTD</span>}</td><td>{date(item.created_at)}</td>
         <td><div className="actions">{item.is_first && <button className="button secondary small" onClick={() => showFtd(item.id)}>Доставка FTD</button>}
+          {item.state === 'pending' && item.provider === 'sandbox' && <>
+            <button type="button" className="button primary small" disabled={busy} onClick={() => void run({ type: 'review_deposit', depositId: item.id, decision: 'approve' }, 'Заявка одобрена. Coins зачислены.')}>Одобрить</button>
+            <button type="button" className="button secondary small" disabled={busy} onClick={() => void run({ type: 'review_deposit', depositId: item.id, decision: 'reject' }, 'Заявка отклонена.')}>Отклонить</button>
+          </>}
           {item.state === 'succeeded' && <button className="button secondary small" onClick={() => setSelection(item.id)}>Возврат</button>}</div></td>
       </tr>)}</tbody></table></div> : <Empty>За выбранный период пополнений нет.</Empty>}</section>
     {activeFtd && <section className="panel shelf" aria-label="Доставка FTD по платежу">
@@ -260,28 +269,99 @@ function Catalog({ data, run, busy }: { data: AdminSnapshot; run: Run; busy: boo
   </div>;
 }
 
-export function Admin({ path, refresh, run, busy }: { path: string; refresh: number; run: Run; busy: boolean }) {
+type AdminActions = { refresh: number; run: Run; busy: boolean };
+
+function BroadcastNotifications({ refresh, run, busy }: AdminActions) {
+  const { api } = useAdminRouting();
+  const [title, setTitle] = useState('');
+  const [detail, setDetail] = useState('');
+  const [data, setData] = useState<NotificationBroadcasts>();
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${api}/notifications`, { cache: 'no-store', signal: controller.signal }).then(async response => {
+      if (!response.ok) throw new Error('Не удалось загрузить историю рассылок.');
+      setData(await response.json());
+      setError('');
+    }).catch(() => {
+      if (!controller.signal.aborted) setError('Не удалось загрузить историю рассылок.');
+    });
+    return () => controller.abort();
+  }, [api, refresh, retry]);
+
+  async function send(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !title.trim() || !detail.trim()) return;
+    if (await run({ type: 'notification_broadcast', title: title.trim(), detail: detail.trim() }, 'Уведомление отправлено.')) {
+      setTitle('');
+      setDetail('');
+    }
+  }
+
+  return <>
+    <PageTitle title="Уведомления" detail="Рассылка в колокольчик всех существующих аккаунтов игроков." />
+    <form className="panel form-panel" onSubmit={send}>
+      <h2>Общее уведомление</h2>
+      <label>Заголовок<input required maxLength={notificationBroadcastLimits.title} value={title}
+        onChange={event => setTitle(event.target.value)} disabled={busy} /></label>
+      <label>Сообщение<textarea required rows={4} maxLength={notificationBroadcastLimits.detail} value={detail}
+        onChange={event => setDetail(event.target.value)} disabled={busy} /></label>
+      {data && <div className="form-total"><span>Аккаунты игроков</span><strong>{metric(data.players)}</strong></div>}
+      <button className="button primary" disabled={busy || !title.trim() || !detail.trim()}>
+        {busy ? 'Отправляем…' : 'Отправить всем игрокам'}
+      </button>
+    </form>
+    <section className="panel shelf" aria-labelledby="broadcast-history">
+      <div className="section-head"><h2 id="broadcast-history">История рассылок</h2></div>
+      {error && <p role="alert" className="notice error">{error} <button type="button" onClick={() => setRetry(value => value + 1)}>Обновить</button></p>}
+      {data?.entries.length ? <div className="table-wrap"><table>
+        <thead><tr><th>Сообщение</th><th>Получатели</th><th>Администратор</th><th>Время</th></tr></thead>
+        <tbody>{data.entries.map(entry => <tr key={entry.id}>
+          <td className="broadcast-copy"><strong>{entry.title}</strong><p>{entry.detail}</p></td>
+          <td>{metric(entry.recipients)}</td><td>{entry.actor}</td><td>{date(entry.created_at)}</td>
+        </tr>)}</tbody>
+      </table></div> : !error && <Empty>{data ? 'Рассылок пока нет.' : 'Загружаем историю рассылок…'}</Empty>}
+    </section>
+  </>;
+}
+
+export function Admin({ path, ...props }: AdminActions & { path: string }) {
+  if (path === 'admin/docs' || path === 'admin/docs/api') return <AdminDocs api={path === 'admin/docs/api'} />;
+  return path === 'admin/notifications' ? <BroadcastNotifications {...props} /> : <AdminReports path={path} {...props} />;
+}
+
+function AdminReports({ path, refresh, run, busy }: AdminActions & { path: string }) {
+  const { api } = useAdminRouting();
   const [days, setDays] = useState(30);
   const [dimension, setDimension] = useState('utm_source');
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState('');
   const [data, setData] = useState<AdminSnapshot>();
   const [error, setError] = useState('');
+  const [manualRefresh, setManualRefresh] = useState(0);
 
   useEffect(() => {
     const value = new URLSearchParams(window.location.search).get('q') ?? '';
     setDraft(value); setQuery(value);
   }, [path]);
   useEffect(() => {
+    if (path !== 'admin/payments') return;
+    const refreshOnFocus = () => setManualRefresh(value => value + 1);
+    window.addEventListener('focus', refreshOnFocus);
+    return () => window.removeEventListener('focus', refreshOnFocus);
+  }, [path]);
+  useEffect(() => {
     const controller = new AbortController();
     const params = new URLSearchParams({ q: query, days: String(days), dimension });
-    fetch(`/api/admin?${params}`, { cache: 'no-store', signal: controller.signal }).then(async response => {
+    fetch(`${api}?${params}`, { cache: 'no-store', signal: controller.signal }).then(async response => {
       const body = await response.json();
       if (!response.ok) throw new Error(body.error);
       setData(body); setError('');
     }).catch(error => { if (error.name !== 'AbortError') setError(error.message || 'Не удалось открыть админку.'); });
     return () => controller.abort();
-  }, [query, days, refresh, dimension]);
+  }, [api, query, days, refresh, dimension, manualRefresh]);
 
   const [title, detail] = labels[path];
   const searchable = ['admin/users', 'admin/transactions', 'admin/payments', 'admin/games'].includes(path);
@@ -299,7 +379,7 @@ export function Admin({ path, refresh, run, busy }: { path: string; refresh: num
           <LedgerTable list={data.ledger.slice(0, 6)} admin /></section></>}
       {path === 'admin/users' && <UsersPanel data={data} run={run} busy={busy} refresh={refresh} />}
       {path === 'admin/catalog' && <Catalog data={data} run={run} busy={busy} />}
-      {path === 'admin/payments' && <Payments data={data} run={run} busy={busy} refresh={refresh} />}
+      {path === 'admin/payments' && <Payments data={data} run={run} busy={busy} refresh={refresh} reload={() => setManualRefresh(value => value + 1)} />}
       {path === 'admin/games' && <section className="panel shelf"><RoundTable list={data.rounds} admin /></section>}
       {path === 'admin/transactions' && <section className="panel shelf"><LedgerTable list={data.ledger} admin /></section>}
       {path === 'admin/analytics' && <section className="panel shelf"><div className="section-head"><h2>Источники трафика</h2>

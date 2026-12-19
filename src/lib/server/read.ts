@@ -31,7 +31,7 @@ async function readPlayer(userId: string): Promise<Player> {
       WHERE i.brand_id = $1 AND i.user_id = $2 AND i.state = 'owned' ORDER BY p.price, i.acquired_at`, params),
     db.query<Ledger>('SELECT * FROM coins_ledger WHERE brand_id = $1 AND user_id = $2 ORDER BY created_at DESC, id LIMIT 100', params),
     db.query<Round>('SELECT * FROM rounds WHERE brand_id = $1 AND user_id = $2 ORDER BY created_at DESC, id LIMIT 100', params),
-    db.query<Deposit>(`SELECT id, country, currency, amount_minor, coins, method, state, is_first, created_at
+    db.query<Deposit>(`SELECT id, country, currency, amount_minor, coins, method, method_id, method_name, state, is_first, created_at
       FROM deposits WHERE brand_id = $1 AND user_id = $2 ORDER BY created_at DESC, id LIMIT 100`, params),
     db.query<BonusWager>(`SELECT id, bonus_coins, multiplier_hundredths, required_coins::float8, played_coins::float8, created_at
       FROM bonus_wagers WHERE brand_id = $1 AND user_id = $2
@@ -96,12 +96,12 @@ export async function readAdmin(days: number, query: string, dimension: string):
       count(*) FILTER (WHERE is_first)::int AS ftd,
       COALESCE(sum(coins) FILTER (WHERE state = 'succeeded'), 0)::float8 AS volume,
       (SELECT count(*)::int FROM rounds WHERE brand_id = $1 AND created_at >= ${period}) AS games
-      FROM deposits WHERE brand_id = $1 AND created_at >= ${period}`, [id, days]),
+      FROM deposits WHERE brand_id = $1 AND COALESCE(reviewed_at, created_at) >= ${period}`, [id, days]),
     db.query<AdminSnapshot['trend'][number]>(`WITH days AS (
       SELECT generate_series((now() AT TIME ZONE 'UTC')::date - ($2::int - 1), (now() AT TIME ZONE 'UTC')::date, '1 day')::date AS day
     ) SELECT days.day::text, COALESCE(sum(d.coins), 0)::float8 AS volume, count(d.id)::int AS deposits
-      FROM days LEFT JOIN deposits d ON d.brand_id = $1 AND d.state = 'succeeded' AND d.created_at >= ${period}
-      AND (d.created_at AT TIME ZONE 'UTC')::date = days.day GROUP BY days.day ORDER BY days.day`, [id, days]),
+      FROM days LEFT JOIN deposits d ON d.brand_id = $1 AND d.state = 'succeeded' AND COALESCE(d.reviewed_at, d.created_at) >= ${period}
+      AND (COALESCE(d.reviewed_at, d.created_at) AT TIME ZONE 'UTC')::date = days.day GROUP BY days.day ORDER BY days.day`, [id, days]),
     db.query<AdminSnapshot['users'][number]>(`SELECT u.id, u.name, u.role, u.banned_at, u.withdrawal_blocked_at,
       u.created_at, w.balance, u.attribution ->> 'utm_source' AS source
       FROM users u JOIN wallets w ON (u.brand_id, u.id) = (w.brand_id, w.user_id)
@@ -112,9 +112,9 @@ export async function readAdmin(days: number, query: string, dimension: string):
         AND ($3 = '' OR strpos(lower(u.name), $3) > 0 OR strpos(u.id::text, $3) > 0 OR strpos(l.id::text, $3) > 0)
       ORDER BY l.created_at DESC, l.id LIMIT 100`, [id, days, query]),
     db.query<AdminSnapshot['deposits'][number]>(`SELECT d.*, u.name FROM deposits d JOIN users u ON (d.brand_id, d.user_id) = (u.brand_id, u.id)
-      WHERE d.brand_id = $1 AND d.created_at >= ${period}
+      WHERE d.brand_id = $1 AND (d.state = 'pending' OR COALESCE(d.reviewed_at, d.created_at) >= ${period})
         AND ($3 = '' OR strpos(lower(u.name), $3) > 0 OR strpos(u.id::text, $3) > 0 OR strpos(d.id::text, $3) > 0)
-      ORDER BY d.created_at DESC, d.id LIMIT 100`, [id, days, query]),
+      ORDER BY (d.state = 'pending') DESC, d.created_at DESC, d.id LIMIT 100`, [id, days, query]),
     db.query<AdminSnapshot['rounds'][number]>(`SELECT r.*, u.name FROM rounds r JOIN users u ON (r.brand_id, r.user_id) = (u.brand_id, u.id)
       WHERE r.brand_id = $1 AND r.created_at >= ${period}
         AND ($3 = '' OR strpos(lower(u.name), $3) > 0 OR strpos(u.id::text, $3) > 0 OR strpos(r.id::text, $3) > 0)

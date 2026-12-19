@@ -16,9 +16,12 @@ const databaseUrl = `postgresql://upgrader@localhost:${config.port}/${name}?host
 const secret = randomBytes(24).toString('hex');
 const port = process.env.VERIFY_PORT || '3194';
 const origin = `http://127.0.0.1:${port}`;
+const adminPort = process.env.VERIFY_ADMIN_PORT || '3193';
+const adminOrigin = `http://127.0.0.1:${adminPort}`;
 const env = { ...process.env, DATABASE_URL: databaseUrl, APP_BRAND: 'skinup', APP_ORIGIN: origin,
-  DEMO_ENABLED: '1', DEMO_ADMIN_KEY: secret, NEXT_TELEMETRY_DISABLED: '1' };
-let server, receiver, db, created = false;
+  DEMO_ENABLED: '1', DEMO_ADMIN_KEY: secret, STEAM_LOGIN_ENABLED: '1', GOOGLE_CLIENT_ID: '', GOOGLE_CLIENT_SECRET: '', NEXT_TELEMETRY_DISABLED: '1' };
+const servers = [];
+let receiver, db, created = false;
 
 async function command(args, commandEnv = env) {
   const child = spawn(process.execPath, args, { env: commandEnv, stdio: 'inherit' });
@@ -28,17 +31,26 @@ async function command(args, commandEnv = env) {
 
 const sessions = { player: '', admin: '' };
 async function api(route, input, role = 'player', expected = 200) {
-  const url = new URL(`/api/${route}`, origin);
+  const service = role === 'admin' ? adminOrigin : origin;
+  const url = new URL(`/api/${route}`, service);
   if (role === 'admin') url.searchParams.set('scope', 'admin');
-  const headers = { origin, cookie: sessions[role], 'content-type': 'application/json' };
+  const headers = { origin: service, cookie: sessions[role], 'content-type': 'application/json' };
   const response = await fetch(url, { headers, ...(input ? { method: 'POST', body: JSON.stringify(input) } : {}) });
   const body = await response.json();
   assert.equal(response.status, expected, `${role} ${route}: ${JSON.stringify(body)}`);
-  const cookie = response.headers.get('set-cookie');
-  if (cookie) sessions[role] = cookie.split(';')[0];
+  const cookies = response.headers.getSetCookie();
+  if (cookies.length) {
+    const cookieJar = new Map(sessions[role].split('; ').filter(Boolean).map(cookie => cookie.split('=')));
+    for (const cookie of cookies) {
+      const [name, value] = cookie.split(';')[0].split('=');
+      if (value) cookieJar.set(name, value); else cookieJar.delete(name);
+    }
+    sessions[role] = [...cookieJar].map(([name, value]) => `${name}=${value}`).join('; ');
+  }
   return body;
 }
 const action = (data, role = 'player', status = 200, key = randomUUID()) => api('action', { ...data, key }, role, status);
+const review = (depositId, decision = 'approve', status = 200, key = randomUUID()) => action({ type: 'review_deposit', depositId, decision }, 'admin', status, key);
 
 try {
   await dbAdmin.connect();
@@ -49,17 +61,42 @@ try {
   db = new pg.Client(databaseUrl);
   await db.connect();
 
-  server = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', port], { env, stdio: 'inherit' });
-  let ready = false;
-  for (let attempt = 0; attempt < 80; attempt++) {
-    if (server.exitCode !== null) break;
-    if (await fetch(`${origin}/api/state`).then(response => response.ok).catch(() => false)) { ready = true; break; }
-    await setTimeout(250);
+  for (const [surface, address] of [['offer', origin], ['admin', adminOrigin]]) {
+    const server = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', new URL(address).port], {
+      env: { ...env, APP_SURFACE: surface, APP_ORIGIN: address, OFFER_ORIGIN: origin }, stdio: 'inherit',
+    });
+    servers.push(server);
+    let ready = false;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      if (server.exitCode !== null) break;
+      if (await fetch(`${address}/api/state${surface === 'admin' ? '?scope=admin' : ''}`).then(response => response.ok).catch(() => false)) { ready = true; break; }
+      await setTimeout(250);
+    }
+    assert(ready, `${surface} did not start`);
   }
-  assert(ready, 'Application did not start');
-  for (const path of ['/', '/inventory', '/deposit', '/withdraw', '/history', '/profile', '/admin', '/admin/users', '/admin/games', '/admin/analytics']) {
+  for (const path of ['/', '/inventory', '/deposit', '/withdraw', '/history', '/profile']) {
     assert.equal((await fetch(`${origin}${path}`)).status, 200, path);
   }
+  for (const path of ['/', '/admin', '/admin/users', '/admin/payments', '/admin/games', '/admin/analytics', '/admin/notifications', '/admin/docs', '/admin/docs/api']) {
+    assert.equal((await fetch(`${adminOrigin}${path}`)).status, 200, path);
+  }
+  for (const [address, path] of [[origin, '/admin'], [origin, '/admin/docs'], [origin, '/admin/docs/api'],
+    [origin, '/api/state?scope=admin'], [adminOrigin, '/deposit'], [adminOrigin, '/api/state']]) {
+    assert.equal((await fetch(`${address}${path}`)).status, 404, path);
+  }
+  const external = await fetch(`${origin}/api/auth/steam/start?returnTo=%2Finventory`, { redirect: 'manual' });
+  const steam = new URL(external.headers.get('location'));
+  assert.equal(steam.origin, 'https://steamcommunity.com');
+  const callback = new URL(steam.searchParams.get('openid.return_to'));
+  assert.equal(callback.origin, origin);
+  const rememberedAttempt = external.headers.getSetCookie()[0].split(';')[0];
+  callback.searchParams.set('openid.mode', 'cancel');
+  const cancelled = await fetch(callback, { redirect: 'manual', headers: { cookie: rememberedAttempt } });
+  assert.equal(cancelled.headers.get('location'), `${origin}/inventory?auth_notice=cancelled`);
+  const repeated = await fetch(callback, { redirect: 'manual', headers: { cookie: rememberedAttempt } });
+  assert.equal(repeated.headers.get('location'), `${origin}/?auth_notice=failed`);
+  const google = await fetch(`${origin}/api/auth/google/start`, { redirect: 'manual' });
+  assert.equal(google.headers.get('location'), `${origin}/?auth_notice=unavailable`);
   assert.equal((await fetch(`${origin}/about`)).status, 404);
   for (const path of ['/art/rust-catalog.png', '/art/skinbump-workshop.jpg', '/brand/skinbump-logo.png', '/brand/skinbump-coin.png', '/brand/favicon-64.png']) {
     const artwork = await fetch(`${origin}${path}`);
@@ -68,7 +105,10 @@ try {
     await artwork.body.cancel();
   }
 
-  await api('admin', null, 'player', 403);
+  await api('admin', null, 'player', 404);
+  await api('admin', null, 'admin', 403);
+  await api('admin/notifications', null, 'admin', 403);
+  await api('notifications', null, 'player', 401);
   await api('withdrawal?amount=1', null, 'player', 401);
   const csrf = await fetch(`${origin}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://unrelated.example' },
     body: JSON.stringify({ role: 'player' }) });
@@ -83,6 +123,10 @@ try {
   const { sub1, ...otherAttribution } = attribution;
   await api('login', { role: 'player', attribution: { ...otherAttribution, sub_id_1: sub1 } });
   const initial = await api('state');
+  const loginInbox = await api('notifications');
+  assert.equal(loginInbox.unread, 1);
+  assert.equal(loginInbox.entries[0].title, 'Вход в аккаунт');
+  assert.equal((await api('notifications', { id: loginInbox.entries[0].id })).unread, 0);
   assert.equal(initial.brand.label, 'SkinBump');
   assert.deepEqual(initial.recentRounds, []);
   assert.equal(initial.player.inventory.length, 3);
@@ -102,25 +146,53 @@ try {
   await action(unaffordable, 'player', 409);
   assert.equal((await api('state')).player.rounds.length, 0);
 
-  const deposit = { type: 'deposit', country: 'AM', amount: 500, outcome: 'succeeded', method: 'mir' };
-  const failedDeposit = await action({ ...deposit, method: 'crypto', outcome: 'failed' });
-  const cancelledDeposit = await action({ ...deposit, method: 'sbp', outcome: 'cancelled' });
+  const deposit = { type: 'deposit', country: 'AM', amount: 500, method: 'mir' };
+  const failedDeposit = await action({ ...deposit, method: 'crypto' });
+  await review(failedDeposit.depositId, 'reject');
+  const pendingDeposit = await action({ ...deposit, method: 'sbp' });
+  await action({ ...deposit, outcome: 'succeeded' }, 'player', 400);
+  await action({ ...deposit, cardNumber: 'sample' }, 'player', 400);
   await action({ ...deposit, method: 'invalid' }, 'player', 400);
   const depositKey = randomUUID();
   const credits = await Promise.all([action(deposit, 'player', 200, depositKey), action(deposit, 'player', 200, depositKey)]);
   assert.deepEqual(credits[0], credits[1]);
-  assert.equal(credits[0].first, true);
+  assert.equal(credits[0].state, 'pending');
+  const beforeReview = await api('state');
+  const pendingInbox = await api('notifications');
+  assert(pendingInbox.unreadEntries.some(entry => entry.tone === 'pending' && entry.href === '/deposit'));
+  assert(!pendingInbox.entries.some(entry => entry.title === 'Баланс пополнен'));
+  assert.equal(beforeReview.player.balance, 0);
+  assert.equal(beforeReview.player.deposits.find(payment => payment.id === credits[0].depositId).state, 'pending');
+  await action({ type: 'review_deposit', depositId: credits[0].depositId, decision: 'approve' }, 'player', 403);
+  assert.deepEqual(await api(`admin/ftd/${credits[0].depositId}`, null, 'admin'), { eventId: null, deliveries: [] });
+  const reviewKey = randomUUID();
+  const approvals = await Promise.all([review(credits[0].depositId, 'approve', 200, reviewKey), review(credits[0].depositId, 'approve', 200, reviewKey)]);
+  assert.deepEqual(approvals[0], approvals[1]);
+  assert.equal(approvals[0].first, true);
+  await review(credits[0].depositId, 'approve', 409);
+  await review(credits[0].depositId, 'reject', 409);
+  const afterReview = await api('notifications', { through: pendingInbox.asOf });
+  assert.equal(afterReview.unread, 1);
+  assert.equal(afterReview.unreadEntries[0].title, 'Баланс пополнен');
+  assert.equal(afterReview.entries.filter(entry => entry.title === 'Баланс пополнен').length, 1);
   await action({ ...deposit, amount: 51 }, 'player', 409, depositKey);
   await action({ ...deposit, method: 'sbp' }, 'player', 409, depositKey);
-  const next = await action({ type: 'deposit', country: 'PL', amount: 10, outcome: 'succeeded' });
-  assert.equal(next.first, false);
+  const next = await action({ type: 'deposit', country: 'PL', amount: 10, method: 'sbp' });
+  assert.equal((await review(next.depositId)).first, false);
   const paid = await api('state');
   assert.equal(paid.player.balance, 1500);
   const methodsById = Object.fromEntries(paid.player.deposits.map(payment => [payment.id, payment.method]));
   assert.equal(methodsById[credits[0].depositId], 'mir');
   assert.equal(methodsById[failedDeposit.depositId], 'crypto');
-  assert.equal(methodsById[cancelledDeposit.depositId], 'sbp');
-  assert.equal(methodsById[next.depositId], null);
+  assert.equal(methodsById[pendingDeposit.depositId], 'sbp');
+  assert.equal(methodsById[next.depositId], 'sbp');
+  assert.equal(paid.player.ledger.filter(row => row.kind === 'deposit' && row.reference_id === credits[0].depositId).length, 1);
+  await api('logout', {});
+  assert.equal((await api('state')).me, null);
+  await api('login', { role: 'player' });
+  const resumed = await api('state');
+  assert.equal(resumed.me.id, initial.me.id);
+  assert.equal(resumed.player.balance, 1500);
 
   const [source, sold] = initial.player.inventory;
   const sale = { type: 'sell', inventoryId: sold.inventoryId, price: sold.price };
@@ -159,7 +231,7 @@ try {
     assert.deepEqual(report.sources, [{ source: value, registrations, ftd: 1 }]);
     assert.deepEqual([...report.subFields].sort(), ['sub1', 'sub_publisher']);
   }
-  await api(`admin/players/${initial.me.id}`, null, 'player', 403);
+  await api(`admin/players/${initial.me.id}`, null, 'player', 404);
   const card = await api(`admin/players/${initial.me.id}`, null, 'admin');
   assert.deepEqual(card.account.attribution, attribution);
   assert.equal(card.rounds[0].id, result.round.id);
@@ -222,7 +294,7 @@ try {
   assert.equal(debit.bonus_delta, -50);
   assert.equal((await api(`rounds/${debit.reference_id}`)).chance_bp, estimate.chance);
   assert.equal((await api(`admin/rounds/${debit.reference_id}`, null, 'admin')).source_price, chosenStake);
-  await api(`admin/rounds/${debit.reference_id}`, null, 'player', 403);
+  await api(`admin/rounds/${debit.reference_id}`, null, 'player', 404);
   assert.equal(afterCoins.player.ledger.reduce((sum, row) => sum + row.amount, 0), afterCoins.player.balance);
 
   const deliveries = [];
@@ -267,11 +339,14 @@ try {
   const originalSession = sessions.player;
   sessions.player = '';
   await api('login', { role: 'player' });
+  assert(!(await api('notifications')).entries.some(entry => entry.title === 'Баланс пополнен'));
+  await api('notifications', { id: afterReview.unreadEntries[0].id });
   await api(`rounds/${debit.reference_id}`, null, 'player', 404);
 
   const wagerPlayer = await api('state');
   const userId = wagerPlayer.me.id;
   const funded = await action(deposit);
+  await review(funded.depositId);
   const bonus = { type: 'bonus', userId, coins: 100, multiplier: 250, reason: 'Wager verification' };
   await action(bonus, 'player', 403);
   const firstWager = await action(bonus, 'admin');
@@ -345,11 +420,42 @@ try {
   assert.equal((await api('withdrawal')).balance, 502);
   const audit = (await api('admin', null, 'admin')).audit.map(entry => entry.action);
   for (const kind of ['wager_edit', 'withdrawal_block', 'withdrawal_unblock']) assert(audit.includes(kind));
+
+  const announcement = { type: 'notification_broadcast', title: 'Тестовая рассылка', detail: 'Сообщение всем игрокам.\nВторая строка.' };
+  const historyBefore = await api('admin/notifications', null, 'admin');
+  assert.deepEqual(historyBefore, { players: 2, entries: [] });
+  await db.query(`INSERT INTO users (brand_id, name, role) VALUES ('forge-test', 'Другой бренд', 'player')`);
+  await action(announcement, 'player', 403);
+  await action({ ...announcement, detail: '  ' }, 'admin', 400);
+  const broadcastKey = randomUUID();
+  const attempts = await Promise.all([action(announcement, 'admin', 200, broadcastKey), action(announcement, 'admin', 200, broadcastKey)]);
+  assert.deepEqual(attempts, [{ recipients: 2 }, { recipients: 2 }]);
+  await action({ ...announcement, title: 'Изменённый текст' }, 'admin', 409, broadcastKey);
+  const historyAfter = await api('admin/notifications', null, 'admin');
+  assert.equal(historyAfter.entries.length, 1);
+  assert.deepEqual(historyAfter.entries.map(({ title, detail, recipients }) => ({ title, detail, recipients })),
+    [{ title: announcement.title, detail: announcement.detail, recipients: 2 }]);
+  assert(historyAfter.entries[0].actor && historyAfter.entries[0].created_at);
+  const checkBroadcast = async () => {
+    const entries = (await api('notifications')).unreadEntries.filter(entry => entry.title === announcement.title);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].detail, announcement.detail);
+    assert.equal(entries[0].category, 'system');
+    return entries[0].id;
+  };
+  const secondPlayerNotice = await checkBroadcast();
+  await api('notifications', { id: secondPlayerNotice });
   sessions.player = originalSession;
-  console.log('Verified odds, round access, stake ledger, FTD, bonus balances, wager changes, and withdrawal and account restrictions.');
+  assert.notEqual(await checkBroadcast(), secondPlayerNotice);
+  const deliveredPlayers = await db.query(`SELECT u.id FROM player_notifications n
+    JOIN users u ON (u.brand_id, u.id) = (n.brand_id, n.user_id) WHERE n.title = $1`, [announcement.title]);
+  assert.deepEqual(deliveredPlayers.rows.map(row => row.id).sort(), [initial.me.id, userId].sort());
+  console.log('Verified odds, round access, stake ledger, FTD, wager and account restrictions, and all-player notifications.');
 } finally {
   if (receiver) await new Promise(resolve => receiver.close(resolve));
-  if (server && server.exitCode === null) { server.kill('SIGTERM'); await once(server, 'exit'); }
+  await Promise.all(servers.filter(server => server.exitCode === null && server.signalCode === null).map(async server => {
+    server.kill('SIGTERM'); await once(server, 'exit');
+  }));
   if (db) await db.end();
   if (created) await dbAdmin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
   await dbAdmin.end();

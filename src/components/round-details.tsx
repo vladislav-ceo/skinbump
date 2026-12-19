@@ -1,25 +1,26 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import Link from 'next/link';
+import { AdminLink as Link, useAdminRouting } from './admin-routing';
 import { ArrowLeft } from 'lucide-react';
 import type { Round } from '@/lib/model';
 import { date, Empty, metric, odds, PageTitle } from './ui';
 
 export function RoundDetails({ id, admin }: { id: string; admin: boolean }) {
+  const { api } = useAdminRouting();
   const [round, setRound] = useState<Round & { name: string }>();
   const [error, setError] = useState('');
 
   useEffect(() => {
     const controller = new AbortController();
-    const route = admin ? '/api/admin/rounds/' : '/api/rounds/';
+    const route = admin ? `${api}/rounds/` : '/api/rounds/';
     fetch(`${route}${encodeURIComponent(id)}`, { cache: 'no-store', signal: controller.signal }).then(async response => {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error);
       setRound(data);
     }).catch(error => { if (error.name !== 'AbortError') setError(error.message); });
     return () => controller.abort();
-  }, [admin, id]);
+  }, [admin, api, id]);
 
   return <><PageTitle title="Детали раунда" detail="Условия и результат, зафиксированные сервером."
     action={<Link className="button secondary small" href={admin ? '/admin/games' : '/history'}><ArrowLeft size={15} /> Назад</Link>} />

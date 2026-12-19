@@ -1,0 +1,29 @@
+{
+  "name": "project-control-center",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "build": "next build --webpack",
+    "start": "next start --hostname 127.0.0.1 --port 3102",
+    "dev": "next dev --hostname 127.0.0.1 --port 3102",
+    "typecheck": "tsc --noEmit",
+    "worker": "node scripts/worker.mjs"
+  },
+  "dependencies": {
+    "lucide-react": "0.468.0",
+    "next": "16.5.1",
+    "pg": "8.23.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/pg": "8.23.1",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "typescript": "5.9.3"
+  }
+}
